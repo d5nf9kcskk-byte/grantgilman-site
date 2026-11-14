@@ -115,12 +115,19 @@ const get = (env, k) => JSON.parse(env.store.get(k) ?? "null");
   env.AI.parent = env;
   put(env, "cfg:x", { client_id: "xc", client_secret: "xs" });
   put(env, "tok:x", { refresh_token: "old", user_id: "1", username: "grant" });
+  // Regression: a since_id older than 7 days made every X search fail with a 400.
+  put(env, "state:x", { since_id: "2118461492211421694", checked_until: new Date(Date.now() - 9 * 86400000).toISOString() });
   calls = [];
   routes = [
     [/api\.x\.com\/2\/oauth2\/token/, () => J({ access_token: "xa", refresh_token: "new" })],
     [/search\/recent/, (u) => {
-      const q = new URL(u).searchParams.get("query");
-      assert.equal(q, "to:grant is:reply -from:grant");
+      const sp = new URL(u).searchParams;
+      assert.equal(sp.get("query"), "to:grant is:reply -from:grant");
+      assert.equal(sp.get("since_id"), null, "no since_id is ever sent");
+      const st = sp.get("start_time");
+      assert.match(st, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, "start_time in the format X accepts");
+      const age = Date.now() - Date.parse(st);
+      assert.ok(age < 7 * 86400000 && age > 6.5 * 86400000, "an old cursor is clamped inside the 7-day window");
       return J({ data: [
         { id: "100", text: "@grant meh", author_id: "9" },
         { id: "101", text: "@grant bad take", author_id: "9" },
@@ -133,8 +140,18 @@ const get = (env, k) => JSON.parse(env.store.get(k) ?? "null");
   const r = await runPlatform(env, "x");
   assert.equal(get(env, "tok:x").refresh_token, "new", "rotated refresh token saved");
   assert.deepEqual(r.hidden.map((h) => h.text), ["@grant meh"]);
-  assert.equal(get(env, "state:x").since_id, "102");
+  const sx = get(env, "state:x");
+  assert.equal(sx.since_id, undefined, "old since_id dropped");
+  assert.ok(Date.now() - Date.parse(sx.checked_until) < 60000, "cursor moves to this run");
   assert.ok(get(env, "seen:x")["101"], "unhideable reply not retried forever");
+
+  // Next run starts from this run's time (minus 15 minutes of overlap), not 7 days back.
+  let nextStart;
+  routes[1] = [/search\/recent/, (u) => ((nextStart = new URL(u).searchParams.get("start_time")), J({ meta: { result_count: 0 } }))];
+  await runPlatform(env, "x");
+  const gap = Date.parse(sx.checked_until) - Date.parse(nextStart);
+  assert.ok(gap >= 14 * 60000 && gap <= 16 * 60000, "second run overlaps the first by 15 minutes");
+  assert.equal(get(env, "status:x").ok, true);
   console.log("x ok");
 }
 

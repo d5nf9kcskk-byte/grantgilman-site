@@ -409,9 +409,15 @@ async function runX(env, b, dry) {
   const H = { authorization: "Bearer " + t.access_token };
 
   const state = (await getJ(env, "state:x")) || {};
+  // Recent search only reaches back 7 days and rejects a since_id older than that, which
+  // broke every run once a week passed with no new replies. Track when the last complete
+  // run started instead, and ask for replies posted after it (with 15 minutes of overlap).
+  const runStarted = Date.now();
+  const floor = runStarted - 6.9 * 86400000;
+  const from = state.checked_until ? Math.max(Date.parse(state.checked_until) - 15 * 60000, floor) : floor;
+  const startTime = new Date(from).toISOString().replace(/\.\d{3}Z$/, "Z");
   const seen = await loadSeen(env, "x");
   const found = new Map();
-  let newest = null;
   let next = null;
   for (let i = 0; i < 3; i++) {
     const params = {
@@ -420,14 +426,13 @@ async function runX(env, b, dry) {
       "tweet.fields": "created_at,author_id,conversation_id",
       expansions: "author_id",
       "user.fields": "username",
-      since_id: state.since_id,
+      start_time: startTime,
       next_token: next,
     };
     const rr = await b.fetch(XAPI + "/tweets/search/recent?" + qs(params), { headers: H });
     const j = await rr.json().catch(() => ({}));
     if ([401, 402, 403].includes(rr.status)) throw new AuthProblem(`X refused the search (${rr.status}): ${j.detail || j.title || ""}. If it mentions credits, the X developer account needs more credit.`);
     if (!rr.ok) throw new Error(`X search ${rr.status} ${j.detail || ""}`);
-    if (i === 0 && j.meta?.newest_id) newest = j.meta.newest_id;
     const users = Object.fromEntries((j.includes?.users || []).map((u) => [u.id, u.username]));
     for (const p of j.data || []) {
       if (seen[p.id] || found.has(p.id)) continue;
@@ -462,7 +467,8 @@ async function runX(env, b, dry) {
     const failedIds = new Set(failed.map((c) => c.id));
     for (const c of items) if (verdicts.has(c.id) && !failedIds.has(c.id)) seen[c.id] = today();
     const allJudged = items.every((c) => verdicts.has(c.id));
-    if (newest && !failed.length && allJudged && !next) state.since_id = newest;
+    if (!failed.length && allJudged && !next) state.checked_until = new Date(runStarted).toISOString();
+    delete state.since_id;
     await putJ(env, "seen:x", seen);
     await putJ(env, "state:x", state);
   }
